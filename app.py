@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -30,7 +31,13 @@ logging.basicConfig(
 )
 log = logging.getLogger("tuya-svitlo")
 
-# Configuration from environment variables
+# Primary source: ZTE real-time power status
+ZTE_STATUS_FILE = os.getenv("ZTE_STATUS_FILE", "/svitlo-bot/light-status.json").strip()
+ZTE_STATUS_URL = os.getenv("ZTE_STATUS_URL", "").strip()
+ZTE_STALE_MINUTES = int(os.getenv("ZTE_STALE_MINUTES", "30"))
+ZTE_RECOVERY_CHECK_MINUTES = int(os.getenv("ZTE_RECOVERY_CHECK_MINUTES", "15"))
+
+# Fallback source: 30-min power outage schedule
 SCHEDULE_FILE = os.getenv("SCHEDULE_FILE", "/svitlo-bot/khm_3_2.json").strip()
 SCHEDULE_URL = os.getenv("SCHEDULE_URL", "").strip()
 QUEUE = os.getenv("SVITLO_QUEUE", "3.2")
@@ -50,6 +57,12 @@ TUYA_DEVICE_NAME = os.getenv("TUYA_DEVICE_NAME", "Розетка(зал)").strip
 SWITCH_CODE = os.getenv("TUYA_SWITCH_CODE", "switch_1").strip()
 
 _stop_requested = False
+
+
+@dataclass
+class SourceState:
+    mode: str = "zte"  # "zte" (primary) or "schedule" (fallback)
+    last_zte_probe_mono: float = 0.0
 
 
 def _handle_signal(signum, _frame):
@@ -83,29 +96,63 @@ def slot_key(dt: datetime) -> tuple[str, str]:
     return dt.strftime("%Y-%m-%d"), f"{dt.hour:02d}:{minute:02d}"
 
 
-def load_schedule_json() -> tuple[dict, str]:
-    """Load schedule from local mounted file first, falling back to HTTP URL."""
-    if SCHEDULE_FILE:
-        path = Path(SCHEDULE_FILE)
+def _load_json(file_path: str, url: str) -> tuple[dict | None, str]:
+    if file_path:
+        path = Path(file_path)
         if path.is_file():
             try:
                 return json.loads(path.read_text(encoding="utf-8")), f"file:{path}"
             except Exception as exc:
-                log.warning("Failed to read local file %s (%s); trying URL fallback.", path, exc)
-        else:
-            log.debug("Local schedule file %s not found; using URL fallback.", path)
+                log.warning("Failed to read %s (%s).", path, exc)
+    if url:
+        try:
+            resp = requests.get(url, timeout=15)
+            resp.raise_for_status()
+            return resp.json(), f"url:{url}"
+        except Exception as exc:
+            log.warning("Failed to fetch %s (%s).", url, exc)
+    return None, "unavailable"
 
-    if not SCHEDULE_URL:
-        raise RuntimeError(f"Schedule file {SCHEDULE_FILE} unavailable and SCHEDULE_URL is empty")
 
-    resp = requests.get(SCHEDULE_URL, timeout=15)
-    resp.raise_for_status()
-    return resp.json(), f"url:{SCHEDULE_URL}"
+def read_zte_status(now: datetime) -> tuple[bool | None, str]:
+    """Read primary ZTE status. Returns (is_on, detail) if fresh (< ZTE_STALE_MINUTES), else (None, reason)."""
+    data, source = _load_json(ZTE_STATUS_FILE, ZTE_STATUS_URL)
+    if not isinstance(data, dict):
+        return None, f"ZTE status not found ({ZTE_STATUS_FILE or ZTE_STATUS_URL})"
+
+    is_on = data.get("is_on")
+    if not isinstance(is_on, bool):
+        return None, f"ZTE status missing boolean 'is_on' ({source})"
+
+    updated_ts = data.get("updated_ts")
+    if isinstance(updated_ts, (int, float)):
+        age_sec = max(0.0, now.timestamp() - float(updated_ts))
+    else:
+        updated_at = data.get("updated_at")
+        if not isinstance(updated_at, str):
+            return None, f"ZTE status missing updated_ts/updated_at ({source})"
+        try:
+            dt = datetime.fromisoformat(updated_at)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TZ)
+            age_sec = max(0.0, (now - dt).total_seconds())
+        except Exception as exc:
+            return None, f"ZTE status invalid updated_at ({exc})"
+
+    age_min = age_sec / 60.0
+    if age_sec >= ZTE_STALE_MINUTES * 60:
+        return None, f"ZTE stale ({age_min:.1f}m >= {ZTE_STALE_MINUTES}m, {source})"
+
+    battery = data.get("battery_pct")
+    bat_str = f", bat={battery}%" if battery is not None else ""
+    return is_on, f"source=zte ({source}, is_on={is_on}, age={age_min:.1f}m{bat_str})"
 
 
-def get_target_state(now: datetime) -> tuple[bool | None, str]:
-    """Read schedule JSON and compute target state for the configured queue."""
-    data, source = load_schedule_json()
+def get_schedule_target_state(now: datetime) -> tuple[bool | None, str]:
+    """Fallback: read 30-min outage schedule JSON and compute target state for QUEUE."""
+    data, source = _load_json(SCHEDULE_FILE, SCHEDULE_URL)
+    if not isinstance(data, dict):
+        return None, f"schedule unavailable ({SCHEDULE_FILE or SCHEDULE_URL})"
 
     regions = data.get("regions") or []
     if not regions:
@@ -118,7 +165,7 @@ def get_target_state(now: datetime) -> tuple[bool | None, str]:
     cur_val = schedule.get(cur_date, {}).get(cur_slot)
     next_val = schedule.get(next_date, {}).get(next_slot)
 
-    reason = f"source={source}, slot {cur_slot}={cur_val}, +{LEAD_MINUTES}m ({next_slot})={next_val}"
+    reason = f"source=schedule ({source}, slot {cur_slot}={cur_val}, +{LEAD_MINUTES}m ({next_slot})={next_val})"
 
     if cur_val is None and next_val is None:
         return None, f"no schedule data ({reason})"
@@ -127,6 +174,37 @@ def get_target_state(now: datetime) -> tuple[bool | None, str]:
     if cur_val == 1:
         return True, reason
     return None, f"unhandled value ({reason})"
+
+
+def resolve_target_state(now: datetime, state: SourceState) -> tuple[bool | None, str]:
+    """Use ZTE as primary source; fall back to schedule if ZTE is stale >= 30m, probing ZTE every 15m."""
+    mono_now = time.monotonic()
+
+    if state.mode == "zte":
+        zte_target, zte_info = read_zte_status(now)
+        if zte_target is not None:
+            return zte_target, zte_info
+
+        log.warning(
+            "Primary ZTE source unavailable (%s). Switching to schedule fallback; will re-check ZTE every %dm.",
+            zte_info,
+            ZTE_RECOVERY_CHECK_MINUTES,
+        )
+        state.mode = "schedule"
+        state.last_zte_probe_mono = mono_now
+        return get_schedule_target_state(now)
+
+    # Fallback mode: check if ZTE recovered every ZTE_RECOVERY_CHECK_MINUTES
+    if (mono_now - state.last_zte_probe_mono) >= ZTE_RECOVERY_CHECK_MINUTES * 60:
+        state.last_zte_probe_mono = mono_now
+        zte_target, zte_info = read_zte_status(now)
+        if zte_target is not None:
+            log.info("Primary ZTE source recovered (%s). Switching back from schedule fallback.", zte_info)
+            state.mode = "zte"
+            return zte_target, zte_info
+        log.info("ZTE recovery probe: still unavailable (%s). Staying on schedule fallback.", zte_info)
+
+    return get_schedule_target_state(now)
 
 
 def create_tuya_cloud() -> tinytuya.Cloud:
@@ -231,6 +309,7 @@ def run_cycle(
     device_id: str,
     max_retry_seconds: float,
     night_off_done_date: str | None,
+    source_state: SourceState,
 ) -> str | None:
     now = datetime.now(TZ)
     today_str = now.strftime("%Y-%m-%d")
@@ -246,15 +325,15 @@ def run_cycle(
             return today_str
         return night_off_done_date
 
-    # 2. Active schedule window 12:00-21:25 (auto-ON at 12:00 if no outage, OFF 5-10m before outage)
+    # 2. Active window 12:00-21:25 (primary: ZTE status; fallback: schedule JSON)
     if not is_in_active_window(now):
         log.debug("Outside active window (%s-%s %s).", ACTIVE_START, ACTIVE_END, TIMEZONE_NAME)
         return night_off_done_date
 
     try:
-        target, reason = get_target_state(now)
+        target, reason = resolve_target_state(now, source_state)
     except Exception as exc:
-        log.error("Failed to read/parse schedule: %s", exc)
+        log.error("Failed to determine target state: %s", exc)
         return night_off_done_date
 
     if target is None:
@@ -280,8 +359,10 @@ def main() -> int:
 
     cloud = create_tuya_cloud()
     device_id = resolve_device_id(cloud)
+    source_state = SourceState()
     log.info(
-        "Started scheduler: device=%s queue=%s window=%s-%s night_off=%s (%s) interval=%dm lead=%dm file=%s",
+        "Started scheduler: device=%s queue=%s window=%s-%s night_off=%s (%s) "
+        "interval=%dm lead=%dm zte_file=%s stale=%dm recovery=%dm schedule_file=%s",
         device_id,
         QUEUE,
         ACTIVE_START,
@@ -290,6 +371,9 @@ def main() -> int:
         TIMEZONE_NAME,
         CHECK_INTERVAL_MINUTES,
         LEAD_MINUTES,
+        ZTE_STATUS_FILE or "(none)",
+        ZTE_STALE_MINUTES,
+        ZTE_RECOVERY_CHECK_MINUTES,
         SCHEDULE_FILE or "(none)",
     )
 
@@ -301,6 +385,7 @@ def main() -> int:
             device_id,
             max_retry_seconds=max(30, CHECK_INTERVAL_MINUTES * 60 - 20),
             night_off_done_date=night_off_done_date,
+            source_state=source_state,
         )
         return 0
 
@@ -312,6 +397,7 @@ def main() -> int:
             device_id,
             max_retry_seconds=max(0.0, next_tick_in - 15),
             night_off_done_date=night_off_done_date,
+            source_state=source_state,
         )
         if _stop_requested:
             break
