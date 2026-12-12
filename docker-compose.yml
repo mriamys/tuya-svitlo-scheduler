@@ -5,3 +5,5 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    volumes:
+      - /home/ubuntu/projects/svitlo-bot:/svitlo-bot:ro

@@ -1,10 +1,12 @@
 import argparse
+import json
 import logging
 import os
 import signal
 import sys
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
@@ -29,11 +31,13 @@ logging.basicConfig(
 log = logging.getLogger("tuya-svitlo")
 
 # Configuration from environment variables
-SCHEDULE_URL = os.getenv("SCHEDULE_URL", "https://mriamys.site/svitlo/khm-3.2.json")
+SCHEDULE_FILE = os.getenv("SCHEDULE_FILE", "/svitlo-bot/khm_3_2.json").strip()
+SCHEDULE_URL = os.getenv("SCHEDULE_URL", "https://mriamys.site/svitlo/khm-3.2.json").strip()
 QUEUE = os.getenv("SVITLO_QUEUE", "3.2")
 
 ACTIVE_START = os.getenv("ACTIVE_START", "12:00")
 ACTIVE_END = os.getenv("ACTIVE_END", "21:25")
+NIGHT_OFF_TIME = os.getenv("NIGHT_OFF_TIME", "21:30")
 CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
 LEAD_MINUTES = int(os.getenv("LEAD_MINUTES", "10"))
 RETRY_INTERVAL_SECONDS = int(os.getenv("RETRY_INTERVAL_SECONDS", "20"))
@@ -61,6 +65,7 @@ def parse_hhmm(value: str) -> int:
 
 ACTIVE_START_MIN = parse_hhmm(ACTIVE_START)
 ACTIVE_END_MIN = parse_hhmm(ACTIVE_END)
+NIGHT_OFF_MIN = parse_hhmm(NIGHT_OFF_TIME)
 
 
 def is_in_active_window(now: datetime) -> bool:
@@ -68,20 +73,43 @@ def is_in_active_window(now: datetime) -> bool:
     return ACTIVE_START_MIN <= current_min <= ACTIVE_END_MIN
 
 
+def is_night_off_period(now: datetime) -> bool:
+    current_min = now.hour * 60 + now.minute
+    return current_min >= NIGHT_OFF_MIN
+
+
 def slot_key(dt: datetime) -> tuple[str, str]:
     minute = 0 if dt.minute < 30 else 30
     return dt.strftime("%Y-%m-%d"), f"{dt.hour:02d}:{minute:02d}"
 
 
-def get_target_state(now: datetime) -> tuple[bool | None, str]:
-    """Fetch schedule JSON and compute target state for the configured queue."""
+def load_schedule_json() -> tuple[dict, str]:
+    """Load schedule from local mounted file first, falling back to HTTP URL."""
+    if SCHEDULE_FILE:
+        path = Path(SCHEDULE_FILE)
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8")), f"file:{path}"
+            except Exception as exc:
+                log.warning("Failed to read local file %s (%s); trying URL fallback.", path, exc)
+        else:
+            log.debug("Local schedule file %s not found; using URL fallback.", path)
+
+    if not SCHEDULE_URL:
+        raise RuntimeError(f"Schedule file {SCHEDULE_FILE} unavailable and SCHEDULE_URL is empty")
+
     resp = requests.get(SCHEDULE_URL, timeout=15)
     resp.raise_for_status()
-    data = resp.json()
+    return resp.json(), f"url:{SCHEDULE_URL}"
+
+
+def get_target_state(now: datetime) -> tuple[bool | None, str]:
+    """Read schedule JSON and compute target state for the configured queue."""
+    data, source = load_schedule_json()
 
     regions = data.get("regions") or []
     if not regions:
-        return None, "empty regions in JSON"
+        return None, f"empty regions ({source})"
 
     schedule = regions[0].get("schedule", {}).get(QUEUE, {})
     cur_date, cur_slot = slot_key(now)
@@ -90,7 +118,7 @@ def get_target_state(now: datetime) -> tuple[bool | None, str]:
     cur_val = schedule.get(cur_date, {}).get(cur_slot)
     next_val = schedule.get(next_date, {}).get(next_slot)
 
-    reason = f"slot {cur_slot}={cur_val}, +{LEAD_MINUTES}m ({next_slot})={next_val}"
+    reason = f"source={source}, slot {cur_slot}={cur_val}, +{LEAD_MINUTES}m ({next_slot})={next_val}"
 
     if cur_val is None and next_val is None:
         return None, f"no schedule data ({reason})"
@@ -178,35 +206,64 @@ def sleep_interruptible(seconds: float) -> None:
         time.sleep(min(1.0, remaining))
 
 
-def run_cycle(cloud: tinytuya.Cloud, device_id: str, max_retry_seconds: float) -> None:
+def apply_with_retries(
+    cloud: tinytuya.Cloud,
+    device_id: str,
+    target: bool,
+    max_retry_seconds: float,
+) -> bool:
+    deadline = time.monotonic() + max(0.0, max_retry_seconds)
+    while not _stop_requested:
+        if try_apply_state(cloud, device_id, target):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log.warning("Retry window ended before success; will continue on next check.")
+            return False
+        wait = min(RETRY_INTERVAL_SECONDS, remaining)
+        log.info("Retrying in %.0fs...", wait)
+        sleep_interruptible(wait)
+    return False
+
+
+def run_cycle(
+    cloud: tinytuya.Cloud,
+    device_id: str,
+    max_retry_seconds: float,
+    night_off_done_date: str | None,
+) -> str | None:
     now = datetime.now(TZ)
+    today_str = now.strftime("%Y-%m-%d")
+
+    # 1. Night auto-off at 21:30 (retry until it succeeds once for today)
+    if is_night_off_period(now):
+        if night_off_done_date == today_str:
+            log.debug("Night auto-off already completed for %s.", today_str)
+            return night_off_done_date
+        log.info("Night auto-off (%s): turning socket OFF.", NIGHT_OFF_TIME)
+        if apply_with_retries(cloud, device_id, False, max_retry_seconds):
+            log.info("Night auto-off confirmed for %s.", today_str)
+            return today_str
+        return night_off_done_date
+
+    # 2. Active schedule window 12:00-21:25 (auto-ON at 12:00 if no outage, OFF 5-10m before outage)
     if not is_in_active_window(now):
         log.debug("Outside active window (%s-%s %s).", ACTIVE_START, ACTIVE_END, TIMEZONE_NAME)
-        return
+        return night_off_done_date
 
     try:
         target, reason = get_target_state(now)
     except Exception as exc:
-        log.error("Failed to fetch/parse schedule from %s: %s", SCHEDULE_URL, exc)
-        return
+        log.error("Failed to read/parse schedule: %s", exc)
+        return night_off_done_date
 
     if target is None:
         log.warning("Skipping action: %s", reason)
-        return
+        return night_off_done_date
 
     log.info("Target=%s (%s)", "ON" if target else "OFF", reason)
-
-    deadline = time.monotonic() + max(0.0, max_retry_seconds)
-    while not _stop_requested:
-        if try_apply_state(cloud, device_id, target):
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            log.warning("Retry window ended before success; will continue on next 5-min check.")
-            return
-        wait = min(RETRY_INTERVAL_SECONDS, remaining)
-        log.info("Retrying in %.0fs...", wait)
-        sleep_interruptible(wait)
+    apply_with_retries(cloud, device_id, target, max_retry_seconds)
+    return night_off_done_date
 
 
 def main() -> int:
@@ -214,7 +271,7 @@ def main() -> int:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Run a single check/apply cycle and exit (retries up to 4 minutes if offline).",
+        help="Run a single check/apply cycle and exit.",
     )
     args = parser.parse_args()
 
@@ -224,25 +281,38 @@ def main() -> int:
     cloud = create_tuya_cloud()
     device_id = resolve_device_id(cloud)
     log.info(
-        "Started scheduler for device=%s queue=%s window=%s-%s (%s), interval=%dm, lead=%dm",
+        "Started scheduler: device=%s queue=%s window=%s-%s night_off=%s (%s) interval=%dm lead=%dm file=%s",
         device_id,
         QUEUE,
         ACTIVE_START,
         ACTIVE_END,
+        NIGHT_OFF_TIME,
         TIMEZONE_NAME,
         CHECK_INTERVAL_MINUTES,
         LEAD_MINUTES,
+        SCHEDULE_FILE or "(none)",
     )
 
+    night_off_done_date: str | None = None
+
     if args.once:
-        run_cycle(cloud, device_id, max_retry_seconds=max(30, CHECK_INTERVAL_MINUTES * 60 - 20))
+        run_cycle(
+            cloud,
+            device_id,
+            max_retry_seconds=max(30, CHECK_INTERVAL_MINUTES * 60 - 20),
+            night_off_done_date=night_off_done_date,
+        )
         return 0
 
     while not _stop_requested:
         now = datetime.now(TZ)
         next_tick_in = seconds_until_next_tick(now)
-        # Keep retrying until ~15s before the next scheduled 5-min tick
-        run_cycle(cloud, device_id, max_retry_seconds=max(0.0, next_tick_in - 15))
+        night_off_done_date = run_cycle(
+            cloud,
+            device_id,
+            max_retry_seconds=max(0.0, next_tick_in - 15),
+            night_off_done_date=night_off_done_date,
+        )
         if _stop_requested:
             break
         sleep_interruptible(seconds_until_next_tick(datetime.now(TZ)))
