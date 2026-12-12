@@ -32,7 +32,7 @@ log = logging.getLogger("tuya-svitlo")
 
 # Configuration from environment variables
 SCHEDULE_FILE = os.getenv("SCHEDULE_FILE", "/svitlo-bot/khm_3_2.json").strip()
-SCHEDULE_URL = os.getenv("SCHEDULE_URL", "https://mriamys.site/svitlo/khm-3.2.json").strip()
+SCHEDULE_URL = os.getenv("SCHEDULE_URL", "").strip()
 QUEUE = os.getenv("SVITLO_QUEUE", "3.2")
 
 ACTIVE_START = os.getenv("ACTIVE_START", "12:00")
