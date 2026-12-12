@@ -1,6 +1,6 @@
 # Tuya Svitlo Scheduler
 
-Автоматическое управление умной розеткой **Tuya / Smart Life** по графику отключений света из локального файла `/svitlo-bot/khm_3_2.json` (с фоллбеком на `https://mriamys.site/svitlo/khm-3.2.json`), упакованное в Docker.
+Автоматическое управление умной розеткой **Tuya / Smart Life** по локальному JSON-файлу графика отключений света (`/svitlo-bot/khm_3_2.json`), упакованное в Docker.
 
 ## Что делает
 
