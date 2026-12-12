@@ -1,0 +1,7 @@
+services:
+  tuya-svitlo:
+    build: .
+    container_name: tuya-svitlo-scheduler
+    restart: unless-stopped
+    env_file:
+      - .env
