@@ -35,7 +35,7 @@ log = logging.getLogger("tuya-svitlo")
 ZTE_STATUS_FILE = os.getenv("ZTE_STATUS_FILE", "/svitlo-bot/light-status.json").strip()
 ZTE_STATUS_URL = os.getenv("ZTE_STATUS_URL", "").strip()
 ZTE_STALE_MINUTES = int(os.getenv("ZTE_STALE_MINUTES", "30"))
-ZTE_RECOVERY_CHECK_MINUTES = int(os.getenv("ZTE_RECOVERY_CHECK_MINUTES", "15"))
+ZTE_RECOVERY_CHECK_MINUTES = int(os.getenv("ZTE_RECOVERY_CHECK_MINUTES", "5"))
 
 # Fallback source: 30-min power outage schedule
 SCHEDULE_FILE = os.getenv("SCHEDULE_FILE", "/svitlo-bot/khm_3_2.json").strip()
